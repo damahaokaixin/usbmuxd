@@ -80,6 +80,95 @@ static struct timeval next_dev_poll_time;
 static int devlist_failures;
 static int device_polling;
 static int device_hotplug = 1;
+static int wrapped_sys_device_mode = 0;
+
+static struct usb_device* find_device(int bus, int address);
+static int submit_vendor_specific(struct libusb_device_handle *handle, struct mode_context *context, libusb_transfer_cb_fn callback);
+static void get_mode_cb(struct libusb_transfer* transfer);
+static void device_complete_initialization(struct mode_context *context, struct libusb_device_handle *handle);
+
+static int usb_device_add_handle(libusb_device* dev, libusb_device_handle* handle)
+{
+	int res;
+	uint8_t bus = libusb_get_bus_number(dev);
+	uint8_t address = libusb_get_device_address(dev);
+	struct libusb_device_descriptor devdesc;
+	struct usb_device *usbdev = find_device(bus, address);
+	if (usbdev) {
+		usbdev->alive = 1;
+		return 0;
+	}
+
+	if ((res = libusb_get_device_descriptor(dev, &devdesc)) != 0) {
+		usbmuxd_log(LL_WARNING, "Could not get device descriptor for device %d-%d: %s", bus, address, libusb_error_name(res));
+		return -1;
+	}
+	if (devdesc.idVendor != VID_APPLE)
+		return -1;
+	if ((devdesc.idProduct != PID_APPLE_T2_COPROCESSOR) &&
+	   ((devdesc.idProduct < PID_APPLE_SILICON_RESTORE_LOW) ||
+		(devdesc.idProduct > PID_APPLE_SILICON_RESTORE_MAX)) &&
+	   ((devdesc.idProduct < PID_RANGE_LOW) ||
+		(devdesc.idProduct > PID_RANGE_MAX)))
+		return -1;
+
+	usbmuxd_log(LL_INFO, "Found new device with v/p %04x:%04x at %d-%d", devdesc.idVendor, devdesc.idProduct, bus, address);
+
+	usbdev = malloc(sizeof(struct usb_device));
+	memset(usbdev, 0, sizeof(*usbdev));
+
+	usbdev->serial[0] = 0;
+	usbdev->bus = bus;
+	usbdev->address = address;
+	usbdev->devdesc = devdesc;
+	usbdev->speed = 0;
+	usbdev->handle = handle;
+	usbdev->alive = 1;
+
+	collection_init(&usbdev->tx_xfers);
+	collection_init(&usbdev->rx_xfers);
+
+	collection_add(&device_list, usbdev);
+
+	if (wrapped_sys_device_mode) {
+		struct mode_context* context = malloc(sizeof(struct mode_context));
+		if (!context) {
+			usbmuxd_log(LL_ERROR, "Failed to allocate wrapped fd mode context for device %i-%i", bus, address);
+			usbdev->alive = 0;
+			return -1;
+		}
+		context->dev = dev;
+		context->bus = bus;
+		context->address = address;
+		context->bRequest = 0;
+		context->wValue = 0;
+		context->wIndex = 0;
+		context->wLength = 0;
+		context->timeout = 0;
+		usbmuxd_log(LL_INFO, "Wrapped fd mode: skipping Apple mode switch probe for device %i-%i", bus, address);
+		device_complete_initialization(context, handle);
+		free(context);
+		return usbdev->alive ? 0 : -1;
+	}
+
+	usbmuxd_log(LL_INFO, "Requesting current mode from device %i-%i", bus, address);
+	struct mode_context* context = malloc(sizeof(struct mode_context));
+	context->dev = dev;
+	context->bus = bus;
+	context->address = address;
+	context->bRequest = APPLE_VEND_SPECIFIC_GET_MODE;
+	context->wValue = 0;
+	context->wIndex = 0;
+	context->wLength = 4;
+	context->timeout = 1000;
+
+	if (submit_vendor_specific(handle, context, get_mode_cb) != 0) {
+		usbmuxd_log(LL_WARNING, "Could not request current mode from device %d-%d", bus, address);
+		usbdev->alive = 0;
+		return -1;
+	}
+	return 0;
+}
 
 static void usb_disconnect(struct usb_device *dev)
 {
@@ -737,77 +826,14 @@ static void get_mode_cb(struct libusb_transfer* transfer)
 static int usb_device_add(libusb_device* dev)
 {
 	int res;
-	// the following are non-blocking operations on the device list
+	libusb_device_handle *handle;
 	uint8_t bus = libusb_get_bus_number(dev);
 	uint8_t address = libusb_get_device_address(dev);
-	struct libusb_device_descriptor devdesc;
-	struct usb_device *usbdev = find_device(bus, address);
-	if(usbdev) {
-		usbdev->alive = 1;
-		return 0; //device already found
-	}
-
-	if((res = libusb_get_device_descriptor(dev, &devdesc)) != 0) {
-		usbmuxd_log(LL_WARNING, "Could not get device descriptor for device %d-%d: %s", bus, address, libusb_error_name(res));
-		return -1;
-	}
-	if(devdesc.idVendor != VID_APPLE)
-		return -1;
-	if((devdesc.idProduct != PID_APPLE_T2_COPROCESSOR) &&
-	   ((devdesc.idProduct < PID_APPLE_SILICON_RESTORE_LOW) ||
-		(devdesc.idProduct > PID_APPLE_SILICON_RESTORE_MAX)) &&
-	   ((devdesc.idProduct < PID_RANGE_LOW) ||
-		(devdesc.idProduct > PID_RANGE_MAX)))
-		return -1;
-	libusb_device_handle *handle;
-	usbmuxd_log(LL_INFO, "Found new device with v/p %04x:%04x at %d-%d", devdesc.idVendor, devdesc.idProduct, bus, address);
-	// No blocking operation can follow: it may be run in the libusb hotplug callback and libusb will refuse any
-	// blocking call
 	if((res = libusb_open(dev, &handle)) != 0) {
 		usbmuxd_log(LL_WARNING, "Could not open device %d-%d: %s", bus, address, libusb_error_name(res));
 		return -1;
 	}
-
-	// Add the created handle to the device list, so we can close it in case of failure/disconnection
-	usbdev = malloc(sizeof(struct usb_device));
-	memset(usbdev, 0, sizeof(*usbdev));
-
-	usbdev->serial[0] = 0;
-	usbdev->bus = bus;
-	usbdev->address = address;
-	usbdev->devdesc = devdesc;
-	usbdev->speed = 0;
-	usbdev->handle = handle;
-	usbdev->alive = 1;
-
-	collection_init(&usbdev->tx_xfers);
-	collection_init(&usbdev->rx_xfers);
-
-	collection_add(&device_list, usbdev);
-
-	// On top of configurations, Apple have multiple "modes" for devices, namely:
-	// 1: An "initial" mode with 4 configurations
-	// 2: "Valeria" mode, where configuration 5 is included with interface for H.265 video capture (activated when recording screen with QuickTime in macOS)
-	// 3: "CDC NCM" mode, where configuration 5 is included with interface for Ethernet/USB (activated using internet-sharing feature in macOS)
-	// Request current mode asynchroniously, so it can be changed in callback if needed
-	usbmuxd_log(LL_INFO, "Requesting current mode from device %i-%i", bus, address);
-	struct mode_context* context = malloc(sizeof(struct mode_context));
-	context->dev = dev;
-	context->bus = bus;
-	context->address = address;
-	context->bRequest = APPLE_VEND_SPECIFIC_GET_MODE;
-	context->wValue = 0;
-	context->wIndex = 0;
-	context->wLength = 4;
-	context->timeout = 1000;
-
-	if(submit_vendor_specific(handle, context, get_mode_cb) != 0) {
-		usbmuxd_log(LL_WARNING, "Could not request current mode from device %d-%d", bus, address);
-		// Schedule device for close and cleanup
-		usbdev->alive = 0;
-		return -1;
-	}
-	return 0;
+	return usb_device_add_handle(dev, handle);
 }
 
 int usb_discover(void)
@@ -1042,6 +1068,7 @@ int usb_init(void)
 
 	devlist_failures = 0;
 	device_polling = 1;
+	wrapped_sys_device_mode = 0;
 	res = libusb_init(NULL);
 
 	if (res != 0) {
@@ -1078,6 +1105,66 @@ int usb_init(void)
 		res = collection_count(&device_list);
 	}
 	return res;
+}
+
+int usb_init_with_fd(int usbfd)
+{
+	int res;
+	libusb_device_handle *handle = NULL;
+	libusb_device *dev = NULL;
+	const struct libusb_version* libusb_version_info = libusb_get_version();
+	usbmuxd_log(LL_NOTICE, "Using libusb %d.%d.%d (wrapped fd mode)", libusb_version_info->major, libusb_version_info->minor, libusb_version_info->micro);
+
+	devlist_failures = 0;
+	device_polling = 0;
+	device_hotplug = 0;
+	wrapped_sys_device_mode = 1;
+
+#if LIBUSB_API_VERSION >= 0x01000106
+	libusb_set_option(NULL, LIBUSB_OPTION_NO_DEVICE_DISCOVERY, 1);
+#endif
+
+	res = libusb_init(NULL);
+	if (res != 0) {
+		usbmuxd_log(LL_FATAL, "libusb_init failed: %s", libusb_error_name(res));
+		return -1;
+	}
+
+#if LIBUSB_API_VERSION >= 0x01000106
+	libusb_set_option(NULL, LIBUSB_OPTION_LOG_LEVEL, (log_level >= LL_DEBUG ? LIBUSB_LOG_LEVEL_DEBUG: (log_level >= LL_WARNING ? LIBUSB_LOG_LEVEL_WARNING: LIBUSB_LOG_LEVEL_NONE)));
+#else
+	libusb_set_debug(NULL, (log_level >= LL_DEBUG ? LIBUSB_LOG_LEVEL_DEBUG: (log_level >= LL_WARNING ? LIBUSB_LOG_LEVEL_WARNING: LIBUSB_LOG_LEVEL_NONE)));
+#endif
+
+	collection_init(&device_list);
+
+	res = libusb_wrap_sys_device(NULL, (intptr_t)usbfd, &handle);
+	usbmuxd_log(LL_INFO, "libusb_wrap_sys_device fd=%d res=%d", usbfd, res);
+	if ((res != 0) || !handle) {
+		if (handle) {
+			libusb_close(handle);
+		}
+		libusb_exit(NULL);
+		return -1;
+	}
+
+	dev = libusb_get_device(handle);
+	if (!dev) {
+		usbmuxd_log(LL_ERROR, "Could not get libusb device from wrapped fd");
+		libusb_close(handle);
+		libusb_exit(NULL);
+		return -1;
+	}
+
+	res = usb_device_add_handle(dev, handle);
+	if (res < 0) {
+		usbmuxd_log(LL_ERROR, "Failed to add wrapped USB device");
+		libusb_close(handle);
+		collection_free(&device_list);
+		libusb_exit(NULL);
+		return res;
+	}
+	return 1;
 }
 
 void usb_shutdown(void)

@@ -72,10 +72,19 @@ static int opt_disable_hotplug = 0;
 static int opt_enable_exit = 0;
 static int opt_exit = 0;
 static int exit_signal = 0;
+static int opt_usb_fd = -1;
 static int daemon_pipe;
 static const char *listen_addr = NULL;
+static int embedded_forced_usb_fd = -1;
+static int embedded_force_usb_fd_enabled = 0;
 
 static int report_to_parent = 0;
+
+void usbmuxd_set_embedded_usb_fd(int usb_fd)
+{
+	embedded_forced_usb_fd = usb_fd;
+	embedded_force_usb_fd_enabled = (usb_fd >= 0);
+}
 
 static int create_socket(void)
 {
@@ -511,6 +520,7 @@ static void usage()
 	printf("  -z, --enable-exit\tEnable \"--exit\" request from other instances and exit\n");
 	printf("                   \tautomatically if no device is attached.\n");
 	printf("  -p, --no-preflight\tDisable lockdownd preflight on new device.\n");
+	printf("  -d, --usbfd FD\tUse an already opened USB device file descriptor.\n");
 #ifdef HAVE_UDEV
 	printf("  -u, --udev\t\tRun in udev operation mode (implies -n and -z).\n");
 #endif
@@ -544,6 +554,7 @@ static void parse_opts(int argc, char **argv)
 		{"disable-hotplug", no_argument, NULL, 'n'},
 		{"enable-exit", no_argument, NULL, 'z'},
 		{"no-preflight", no_argument, NULL, 'p'},
+		{"usbfd", required_argument, NULL, 'd'},
 #ifdef HAVE_UDEV
 		{"udev", no_argument, NULL, 'u'},
 #endif
@@ -562,11 +573,11 @@ static void parse_opts(int argc, char **argv)
 	int c;
 
 #ifdef HAVE_SYSTEMD
-	const char* opts_spec = "hfvVuU:xXsnzl:pC:S:P:";
+	const char* opts_spec = "hfvVuU:xXsnzl:pd:C:S:P:";
 #elif HAVE_UDEV
-	const char* opts_spec = "hfvVuU:xXnzl:pC:S:P:";
+	const char* opts_spec = "hfvVuU:xXnzl:pd:C:S:P:";
 #else
-	const char* opts_spec = "hfvVU:xXnzl:pC:S:P:";
+	const char* opts_spec = "hfvVU:xXnzl:pd:C:S:P:";
 #endif
 
 	while (1) {
@@ -594,6 +605,14 @@ static void parse_opts(int argc, char **argv)
 			break;
 		case 'p':
 			no_preflight = 1;
+			break;
+		case 'd':
+			if (!*optarg || *optarg == '-') {
+				usbmuxd_log(LL_FATAL, "ERROR: --usbfd requires an argument");
+				usage();
+				exit(2);
+			}
+			opt_usb_fd = atoi(optarg);
 			break;
 #ifdef HAVE_UDEV
 		case 'u':
@@ -680,7 +699,24 @@ int main(int argc, char *argv[])
 	struct flock lock;
 	char pids[10];
 
+	verbose = 0;
+	foreground = 0;
+	drop_privileges = 0;
+	drop_user = NULL;
+	opt_disable_hotplug = 0;
+	opt_enable_exit = 0;
+	opt_exit = 0;
+	exit_signal = 0;
+	opt_usb_fd = -1;
+	listen_addr = NULL;
+	lockfile = DEFAULT_LOCKFILE;
+	report_to_parent = 0;
+	no_preflight = 0;
+
 	parse_opts(argc, argv);
+	if (embedded_force_usb_fd_enabled) {
+		opt_usb_fd = embedded_forced_usb_fd;
+	}
 
 	argc -= optind;
 	argv += optind;
@@ -887,7 +923,12 @@ int main(int argc, char *argv[])
 	client_init();
 	device_init();
 	usbmuxd_log(LL_INFO, "Initializing USB");
-	if((res = usb_init()) < 0)
+	if (opt_usb_fd >= 0) {
+		res = usb_init_with_fd(opt_usb_fd);
+	} else {
+		res = usb_init();
+	}
+	if(res < 0)
 		goto terminate;
 
 	usbmuxd_log(LL_INFO, "%d device%s detected", res, (res==1)?"":"s");
